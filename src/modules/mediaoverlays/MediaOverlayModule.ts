@@ -39,12 +39,13 @@ log.setLevel("trace", true);
 // Read Aloud
 
 export interface MediaOverlayModuleAPI {
-  started: any;
-  stopped: any;
-  paused: any;
-  resumed: any;
-  finished: any;
-  updateSettings: any;
+  started?: any;
+  /** Called when the module stops playback itself (not on external stopReadAloud()). */
+  stopped?: () => void;
+  paused?: any;
+  resumed?: any;
+  finished?: any;
+  updateSettings?: any;
 }
 export interface MediaOverlayModuleProperties {
   color?: string;
@@ -64,6 +65,20 @@ export interface MediaOverlayModuleConfig extends MediaOverlayModuleProperties {
 interface MediaOverlayBeginEnd {
   begin?: number;
   end?: number;
+}
+
+/**
+ * Where in the resource media overlay playback should start after navigation.
+ * - element: the element the navigation targeted (bookmark, note, fragment).
+ *   Playback starts at the first SMIL pair that contains or follows it.
+ * - firstVisible: start at the first SMIL pair visible in the viewport.
+ *   Used for positions without an element (e.g. progression), and as a
+ *   fallback when element gives no match.
+ * Without a match, playback starts at the beginning of the resource.
+ */
+export interface MediaOverlayStartTarget {
+  element?: Element | null;
+  firstVisible?: boolean;
 }
 
 
@@ -107,6 +122,16 @@ export class MediaOverlayModule implements ReaderModule {
   private currentBufferedOffset: number = 0;
   private currentBufferedDuration: number = 0;
   private currentBufferedSrc?: string;
+  private pendingStartTarget?: MediaOverlayStartTarget;
+  // Set when the user has navigated while playback was stopped. The next
+  // startReadAloud() then starts at the navigation target (currentAudioBegin)
+  // instead of an audio position saved by the app.
+  private navigatedWhileStopped = false;
+  // Reading order index the module turned from on autoTurn. Distinguishes
+  // the module's own page turn (continue past resources without audio)
+  // from user navigation (stop playback in resources without audio).
+  private autoTurnFromIndex?: number;
+  private api?: MediaOverlayModuleAPI;
 
   public static create(config: MediaOverlayModuleConfig) {
     const mediaOverlay = new this(
@@ -114,6 +139,7 @@ export class MediaOverlayModule implements ReaderModule {
       config.settings,
       config as MediaOverlayModuleProperties
     );
+    mediaOverlay.api = config.api;
     mediaOverlay.start();
     return mediaOverlay;
   }
@@ -149,18 +175,87 @@ export class MediaOverlayModule implements ReaderModule {
     });
   }
 
-  async initializeResource(links: Array<Link | undefined>) {
+  async initializeResource(
+    links: Array<Link | undefined>,
+    startTarget?: MediaOverlayStartTarget
+  ) {
     if (!this.bufferedMode) {
+      // The first resource after startup restores the reading position; it
+      // is not user navigation, so a saved audio position still applies.
+      const hadResource = this.currentLinks !== undefined;
       this.currentLinks = links;
       this.currentLinkIndex = 0;
-      await this.playLink();
+      this.pendingStartTarget = startTarget;
+      const userNavigation = !this.consumeAutoTurn();
+      if (userNavigation && hadResource && !this.settings.playing) {
+        this.navigatedWhileStopped = true;
+      }
+      await this.playLink(userNavigation);
     }
   }
 
-  private async playLink() {
+  /**
+   * Turns to the next resource (autoTurn) and marks the turn as coming
+   * from the module. Stops instead at the end of the publication.
+   */
+  private autoTurnToNextResource() {
+    const current = this.navigator.currentResource();
+    const last = this.navigator.publication.readingOrder.length - 1;
+    if (this.audioElement) {
+      this.audioElement.pause();
+    }
+    if (current === undefined || current >= last) {
+      this.autoTurnFromIndex = undefined;
+      void this.stopReadAloudAndNotify();
+      return;
+    }
+    this.autoTurnFromIndex = current;
+    this.navigator.nextResource();
+  }
+
+  /** Is the resource now loading the result of the module's own autoTurn? */
+  private consumeAutoTurn(): boolean {
+    const from = this.autoTurnFromIndex;
+    this.autoTurnFromIndex = undefined;
+    const current = this.navigator.currentResource();
+    return from !== undefined && current !== undefined && current > from;
+  }
+
+  /** Stops playback and notifies the app if it was actually playing. */
+  private async stopReadAloudAndNotify() {
+    const wasPlaying = this.settings.playing;
+    await this.stopReadAloud();
+    if (wasPlaying) {
+      this.api?.stopped?.();
+    }
+  }
+
+  /**
+   * @param userNavigation true when the resource was loaded by the user
+   *   (table of contents, next/previous, bookmark etc.) and not by the
+   *   module's own autoTurn. Resources without audio then stop playback
+   *   instead of being skipped.
+   */
+  private async playLink(userNavigation: boolean = false) {
+    // The start target only applies to the first link after navigation,
+    // not to subsequent calls (next page in a spread, autoTurn etc.).
+    const startTarget = this.pendingStartTarget;
+    this.pendingStartTarget = undefined;
     let link = this.currentLinks[this.currentLinkIndex];
     if (link?.Properties?.MediaOverlay) {
-      this.ensureOnTimeUpdate(false, false);
+      // Detach time tracking from the previous resource (timeupdate listener
+      // and requestAnimationFrame loop). Otherwise trackCurrentTime() treats
+      // currentTime=0 on audio source change as a rewind and jumps to the
+      // first pair of the resource instead of the chosen start target.
+      // playClip() re-attaches tracking after play().
+      this.ensureOnTimeUpdate(true, false);
+      if (userNavigation && this.audioElement && !this.audioElement.paused) {
+        // On user navigation we must seek to the new start target. If audio
+        // is still playing (same audio file, e.g. a bookmark in the same
+        // resource), playClip() could otherwise treat playback as contiguous
+        // and continue where it was. Pausing forces a seek in playClip().
+        this.audioElement.pause();
+      }
       const moUrl = link.Properties?.MediaOverlay;
 
       const moUrlObjFull = new URL(moUrl, this.publication.manifestUrl);
@@ -196,11 +291,19 @@ export class MediaOverlayModule implements ReaderModule {
 
       const href = link.HrefDecoded || link.Href;
       const hrefUrlObj = new URL("https://dita.digital/" + href);
+      const textHref = hrefUrlObj.pathname.substring(1);
+
+      const startFragmentId = this.findStartFragmentId(
+        textHref,
+        link.MediaOverlays,
+        startTarget
+      );
+      log.log("playLink() startFragmentId: " + startFragmentId);
 
       await this.playMediaOverlays(
-        hrefUrlObj.pathname.substring(1),
+        textHref,
         link.MediaOverlays,
-        undefined
+        startFragmentId ? [startFragmentId] : undefined
       );
     } else {
       if (this.audioElement) {
@@ -208,15 +311,18 @@ export class MediaOverlayModule implements ReaderModule {
       }
       if (this.currentLinks.length > 1 && this.currentLinkIndex === 0) {
         this.currentLinkIndex++;
-        await this.playLink();
+        await this.playLink(userNavigation);
       } else {
-        if (this.settings.autoTurn && this.settings.playing) {
-          if (this.audioElement) {
-            this.audioElement.pause();
-          }
-          this.navigator.nextResource();
+        if (
+          this.settings.autoTurn &&
+          this.settings.playing &&
+          !userNavigation
+        ) {
+          // Playback turned here by itself: skip past the resource without audio.
+          this.autoTurnToNextResource();
         } else {
-          await this.stopReadAloud();
+          // The user navigated here (or autoTurn is off): stay and stop.
+          await this.stopReadAloudAndNotify();
         }
       }
     }
@@ -476,7 +582,14 @@ export class MediaOverlayModule implements ReaderModule {
         this.currentLinks[this.currentLinkIndex]?.Properties?.MediaOverlay
       ) {
         log.log("startReadAloud(): audioElement finnes");
-        if (startTime) {
+        if (this.navigatedWhileStopped) {
+          // The user has navigated since playback stopped: start at the
+          // target (set by playLink()), not at the saved position.
+          log.log(
+            "startReadAloud(): ignoring startTime after navigation",
+            startTime
+          );
+        } else if (startTime) {
           this.currentAudioBegin = startTime;
         }
         const timeToSeekTo = this.currentAudioBegin
@@ -489,6 +602,7 @@ export class MediaOverlayModule implements ReaderModule {
         this.ensureOnTimeUpdate(false, true);
         this.audioElement.volume = this.settings.volume;
         this.audioElement.playbackRate = this.settings.rate;
+        this.navigatedWhileStopped = false;
       } else {
         log.log("startReadAloud(): audioElement finnes ikke");
         if (this.currentLinks.length > 1 && this.currentLinkIndex === 0) {
@@ -497,9 +611,9 @@ export class MediaOverlayModule implements ReaderModule {
           await this.playLink();
         } else {
           if (this.settings.autoTurn && this.settings.playing) {
-            this.navigator.nextResource();
+            this.autoTurnToNextResource();
           } else {
-            await this.stopReadAloud();
+            await this.stopReadAloudAndNotify();
           }
         }
       }
@@ -573,6 +687,117 @@ export class MediaOverlayModule implements ReaderModule {
       }
     }
     return ret;
+  }
+
+  /**
+   * Finds the id (as written in the SMIL) of the text/audio pair playback
+   * should start at, given a start target from navigation. Returns undefined
+   * when there is no target or no match (=> start of the resource).
+   */
+  private findStartFragmentId(
+    textHref: string,
+    rootMo: MediaOverlayNode,
+    startTarget: MediaOverlayStartTarget | undefined
+  ): string | undefined {
+    if (!startTarget || (!startTarget.element && !startTarget.firstVisible)) {
+      return undefined;
+    }
+    const iframe = this.navigator.iframes[this.currentLinkIndex];
+    const doc = iframe?.contentDocument;
+    if (!doc) {
+      return undefined;
+    }
+
+    // All leaf pairs in the SMIL that point into this document, in SMIL order
+    // (in practice document order), paired with their DOM element.
+    const candidates: Array<{ id: string; element: Element }> = [];
+    const seen = new Set<string>();
+    const generator = this.textAudioPairGenerator(rootMo);
+    for (let r = generator.next(); !r.done; r = generator.next()) {
+      const node = r.value;
+      if (!node?.Text || !node.Audio) continue;
+      const textUrl = new URL("https://dita.digital/" + node.Text);
+      if (textUrl.pathname.substring(1) !== textHref || !textUrl.hash) {
+        continue;
+      }
+      // The raw id is used with findDepthFirstTextAudioPair(), which compares
+      // against the undecoded hash; the decoded id is used with the DOM.
+      const id = textUrl.hash.substring(1);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      let element: Element | null = null;
+      try {
+        element = doc.getElementById(decodeURIComponent(id));
+      } catch {
+        element = doc.getElementById(id);
+      }
+      if (element) {
+        candidates.push({ id, element });
+      }
+    }
+    if (candidates.length === 0) {
+      return undefined;
+    }
+
+    // 1) First pair that contains, equals or follows the target element.
+    const target = startTarget.element;
+    if (target) {
+      for (const c of candidates) {
+        if (
+          c.element === target ||
+          c.element.contains(target) ||
+          target.compareDocumentPosition(c.element) &
+            Node.DOCUMENT_POSITION_FOLLOWING
+        ) {
+          return c.id;
+        }
+      }
+    }
+
+    // 2) First pair visible in the viewport. The view has already been
+    //    scrolled to the target, so this is also a good fallback for 1).
+    const win = doc.defaultView;
+    if (win) {
+      const frameRect = iframe.getBoundingClientRect();
+      for (const c of candidates) {
+        if (this.isElementVisible(c.element, win, frameRect)) {
+          return c.id;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private isElementVisible(
+    element: Element,
+    win: Window,
+    frameRect: DOMRect
+  ): boolean {
+    const r = element.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) {
+      return false;
+    }
+    // Within the iframe's own viewport (paginated mode scrolls inside the iframe).
+    if (
+      r.bottom <= 0 ||
+      r.top >= win.innerHeight ||
+      r.right <= 0 ||
+      r.left >= win.innerWidth
+    ) {
+      return false;
+    }
+    // Within the main window (scroll mode: the iframe is tall and scrolls in
+    // the parent).
+    const top = frameRect.top + r.top;
+    const bottom = frameRect.top + r.bottom;
+    const left = frameRect.left + r.left;
+    const right = frameRect.left + r.right;
+    return (
+      bottom > 0 &&
+      top < window.innerHeight &&
+      right > 0 &&
+      left < window.innerWidth
+    );
   }
 
   findDepthFirstTextAudioPair(
@@ -724,9 +949,9 @@ export class MediaOverlayModule implements ReaderModule {
           this.audioElement.pause();
           if (this.settings.autoTurn && this.settings.playing) {
             this.audioElement.pause();
-            this.navigator.nextResource();
+            this.autoTurnToNextResource();
           } else {
-            this.stopReadAloud();
+            this.stopReadAloudAndNotify();
           }
         }
       } else {
@@ -773,9 +998,9 @@ export class MediaOverlayModule implements ReaderModule {
         this.audioElement.pause();
         if (this.settings.autoTurn && this.settings.playing) {
           this.audioElement.pause();
-          this.navigator.nextResource();
+          this.autoTurnToNextResource();
         } else {
-          this.stopReadAloud();
+          this.stopReadAloudAndNotify();
         }
       }
     }
@@ -932,7 +1157,10 @@ export class MediaOverlayModule implements ReaderModule {
           this.previousAudioUrl === this.currentAudioUrl &&
           typeof this.previousAudioEnd !== "undefined" &&
           Math.abs(this.previousAudioEnd - this.audioElement.currentTime) <= 2;
-        this.ensureOnTimeUpdate(false, false);
+        // Audio is already playing: make sure tracking is attached
+        // (playLink() may have detached it on navigation within the same
+        // audio file).
+        this.ensureOnTimeUpdate(false, true);
         if (contiguous) {
           log.log("playMediaOverlaysAudio() - playClip() - ensureOnTimeUpdate");
         } else {
@@ -1009,9 +1237,9 @@ export class MediaOverlayModule implements ReaderModule {
           } else {
             if (this.settings.autoTurn && this.settings.playing) {
               this.audioElement.pause();
-              this.navigator.nextResource();
+              this.autoTurnToNextResource();
             } else {
-              this.stopReadAloud();
+              this.stopReadAloudAndNotify();
             }
           }
         });
@@ -1114,6 +1342,10 @@ export class MediaOverlayModule implements ReaderModule {
 
   ensureOnTimeUpdate = (remove: boolean, replace: boolean) => {
     if (remove) {
+      // Cancel a pending (trailing) autoscroll to the previous sentence.
+      // Otherwise it scrolls back to the old position up to 500 ms after the
+      // user has navigated elsewhere in the same resource.
+      this.throttledScrollIntoView.cancel();
       if (this.__ontimeupdate) {
         this.__ontimeupdate = false;
         if (this.audioElement) {

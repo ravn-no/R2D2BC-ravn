@@ -67,6 +67,7 @@ import BookView from "../views/BookView";
 import {
   MediaOverlayModule,
   MediaOverlayModuleConfig,
+  MediaOverlayStartTarget,
 } from "../modules/mediaoverlays/MediaOverlayModule";
 import { D2Link, Link } from "../model/Link";
 import SampleReadEventHandler from "../modules/sampleread/SampleReadEventHandler";
@@ -1561,11 +1562,14 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
       }
 
       setTimeout(async () => {
+        // Where media overlay playback should start, derived from the navigation target.
+        let moStartTarget: MediaOverlayStartTarget | undefined;
         if (this.newElementId) {
           const element = (iframe.contentDocument as any).getElementById(
             this.newElementId
           );
           this.view?.goToElement?.(element);
+          moStartTarget = { element };
           this.newElementId = undefined;
         } else if (
           this.newPosition &&
@@ -1575,9 +1579,24 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
             ?.selectionInfo.rangeInfo.startContainerElementCssSelector;
           if (startContainer) {
             this.view?.goToCssSelector(startContainer);
+            let element: Element | null = null;
+            try {
+              element =
+                iframe.contentDocument?.querySelector(startContainer) ?? null;
+            } catch {
+              /* invalid selector - fall back to first visible element */
+            }
+            moStartTarget = { element, firstVisible: true };
           }
         } else if (bookViewPosition && bookViewPosition >= 0) {
           this.view?.goToProgression(bookViewPosition);
+          // Only positions inside the resource (e.g. bookmarks without an
+          // element, saved reading position). 0 = start of resource (as
+          // before), 1 = previous resource, where playback should still start
+          // from the beginning.
+          if (bookViewPosition > 0 && bookViewPosition < 1) {
+            moStartTarget = { firstVisible: true };
+          }
         }
 
         this.newPosition = undefined;
@@ -1597,7 +1616,10 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
           this.hasMediaOverlays
         ) {
           let link = this.currentLink();
-          await this.mediaOverlayModule?.initializeResource(link);
+          await this.mediaOverlayModule?.initializeResource(
+            link,
+            moStartTarget
+          );
         }
         await this.updatePositionInfo();
         await this.view?.setSize();
@@ -3046,12 +3068,17 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
             this.currentChapterLink.href + "#" + this.newElementId;
         }
 
+        // Where media overlay playback should start, derived from the navigation target.
+        let moStartTarget: MediaOverlayStartTarget = { firstVisible: true };
         if (this.newElementId) {
           for (const iframe of this.iframes) {
             const element = (iframe.contentDocument as any).getElementById(
               this.newElementId
             );
             this.view?.goToElement?.(element);
+            if (element && !moStartTarget.element) {
+              moStartTarget = { element, firstVisible: true };
+            }
           }
           this.newElementId = undefined;
         } else {
@@ -3060,10 +3087,35 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
               ?.selectionInfo.rangeInfo.startContainerElementCssSelector;
             if (startContainer) {
               this.view?.goToCssSelector(startContainer);
+              try {
+                const element =
+                  this.iframes[0].contentDocument?.querySelector(
+                    startContainer
+                  ) ?? null;
+                moStartTarget = { element, firstVisible: true };
+              } catch {
+                /* invalid selector - fall back to first visible element */
+              }
             }
           } else {
             this.view?.goToProgression(locator.locations.progression ?? 0);
           }
+        }
+
+        // The resource is already loaded, so handleIFrameLoad() does not run.
+        // If media overlay audio is playing, restart it at the target -
+        // otherwise it continues where it was and autoscroll pulls the view
+        // back. If playback is stopped, prepare the start point so the next
+        // play starts at the target.
+        if (
+          this.rights.enableMediaOverlays &&
+          this.mediaOverlayModule !== undefined &&
+          this.hasMediaOverlays
+        ) {
+          await this.mediaOverlayModule.initializeResource(
+            this.currentLink(),
+            moStartTarget
+          );
         }
 
         let currentLocation = this.currentChapterLink.href;
@@ -3192,13 +3244,9 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
           await this.contentProtectionModule.initializeResource();
         }
 
-        if (
-          this.rights.enableMediaOverlays &&
-          this.mediaOverlayModule !== undefined &&
-          this.hasMediaOverlays
-        ) {
-          await this.mediaOverlayModule.initializeResource(this.currentLink());
-        }
+        // Media overlays are initialized in handleIFrameLoad() once the new
+        // resource is loaded and scrolled to the target. A call here (before
+        // loading) started audio from the resource start and raced with it.
 
         if (
           this.rights.enableContentProtection &&

@@ -526,6 +526,11 @@ export default class D2Reader {
       this.navigator.seekBufferedBy(deltaSeconds);
     }
   };
+  seekReadAloudBy = (deltaSeconds: number) => {
+    if (this.navigator instanceof IFrameNavigator) {
+      this.navigator.seekReadAloudBy(deltaSeconds);
+    }
+  };
   getBufferedState = () => {
     if (this.navigator instanceof IFrameNavigator) {
       return this.navigator.getBufferedState();

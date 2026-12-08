@@ -2361,6 +2361,16 @@ export class IFrameNavigator extends EventEmitter implements Navigator {
       this.mediaOverlayModule?.seekBufferedBy(deltaSeconds);
     }
   }
+  // Seek in read-aloud audio (buffered or not), across sentences.
+  seekReadAloudBy(deltaSeconds: number) {
+    if (
+      this.rights.enableMediaOverlays &&
+      this.mediaOverlayModule !== undefined &&
+      this.hasMediaOverlays
+    ) {
+      this.mediaOverlayModule?.seekReadAloudBy(deltaSeconds);
+    }
+  }
   getBufferedState(): { position: number; src: string } | undefined {
     if (
       this.rights.enableMediaOverlays &&

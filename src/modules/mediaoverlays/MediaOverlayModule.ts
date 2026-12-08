@@ -573,6 +573,196 @@ export class MediaOverlayModule implements ReaderModule {
     return { position, src: this.currentBufferedSrc };
   }
 
+  /**
+   * Seeks deltaSeconds (negative = backward) in the read-aloud audio of the
+   * current resource, across SMIL pairs. Works both for one audio file with
+   * clipBegin/clipEnd and for one audio file per pair. Seeking before the
+   * first pair stops at the start of the resource; seeking past the last
+   * pair goes to its end, so normal end handling (autoTurn/stop) takes over.
+   * Calls are serialized so repeated clicks add up.
+   */
+  seekReadAloudBy(deltaSeconds: number): Promise<void> {
+    this.seekQueue = this.seekQueue
+      .then(() =>
+        this.bufferedMode
+          ? this.seekBufferedBy(deltaSeconds)
+          : this.doSeekReadAloudBy(deltaSeconds)
+      )
+      .catch((e) => log.error("seekReadAloudBy failed", e));
+    return this.seekQueue;
+  }
+
+  private seekQueue: Promise<void> = Promise.resolve();
+  private audioDurationCache = new Map<string, number>();
+
+  private async doSeekReadAloudBy(deltaSeconds: number) {
+    const audio = this.audioElement;
+    const current = this.mediaOverlayTextAudioPair;
+    const root = this.mediaOverlayRoot;
+    if (!audio) {
+      return;
+    }
+    const pairs =
+      current && root ? this.pairsInSameDocument(root, current) : [];
+    let index = current ? pairs.indexOf(current) : -1;
+    if (!current || index < 0) {
+      // No SMIL context: plain seek within the current audio file.
+      audio.currentTime = Math.max(0, audio.currentTime + deltaSeconds);
+      return;
+    }
+
+    // Offset relative to the start of the current pair.
+    const currentBegin = this.getBeginEndFromNode(current).begin ?? 0;
+    let offset = audio.currentTime - currentBegin + deltaSeconds;
+
+    if (offset < 0) {
+      while (offset < 0 && index > 0) {
+        index--;
+        const duration = await this.getPairDuration(pairs[index]);
+        if (duration === undefined) {
+          offset = 0;
+          break;
+        }
+        offset += duration;
+      }
+      offset = Math.max(0, offset);
+    } else {
+      while (true) {
+        const duration = await this.getPairDuration(pairs[index]);
+        if (duration === undefined) {
+          break; // Unknown length: seek inside this pair, the player clamps.
+        }
+        if (offset < duration) {
+          break;
+        }
+        if (index === pairs.length - 1) {
+          offset = duration; // End of the resource.
+          break;
+        }
+        offset -= duration;
+        index++;
+      }
+    }
+
+    await this.seekToPair(pairs[index], offset);
+  }
+
+  /** All leaf pairs with audio whose text is in the same document as pair. */
+  private pairsInSameDocument(
+    root: MediaOverlayNode,
+    pair: MediaOverlayNode
+  ): MediaOverlayNode[] {
+    const textPath = (mo: MediaOverlayNode) =>
+      mo.Text ? new URL("https://dita.digital/" + mo.Text).pathname : "";
+    const path = textPath(pair);
+    const pairs: MediaOverlayNode[] = [];
+    for (const mo of this.textAudioPairGenerator(root)) {
+      if (mo?.Audio && textPath(mo) === path) {
+        pairs.push(mo);
+      }
+    }
+    return pairs;
+  }
+
+  /** Length in seconds of the audio clip of a pair, if it can be found. */
+  private async getPairDuration(
+    mo: MediaOverlayNode
+  ): Promise<number | undefined> {
+    const beginEnd = this.getBeginEndFromNode(mo);
+    const begin = beginEnd.begin ?? 0;
+    // The backend writes "#t=0,0" for audio without clipBegin/clipEnd (one
+    // file per pair), so an end that is not after begin means "to the end of
+    // the file".
+    if (beginEnd.end !== undefined && beginEnd.end > begin) {
+      return beginEnd.end - begin;
+    }
+    const fileDuration = await this.getAudioDuration(this.getUrlNoQuery(mo));
+    return fileDuration === undefined ? undefined : fileDuration - begin;
+  }
+
+  /** Length of an audio file, read from its metadata (cached). */
+  private getAudioDuration(url: string): Promise<number | undefined> {
+    if (
+      url === this.currentAudioUrl &&
+      this.audioElement &&
+      isFinite(this.audioElement.duration)
+    ) {
+      return Promise.resolve(this.audioElement.duration);
+    }
+    const cached = this.audioDurationCache.get(url);
+    if (cached !== undefined) {
+      return Promise.resolve(cached);
+    }
+    return new Promise((resolve) => {
+      const probe = new Audio();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (duration: number | undefined) => {
+        if (timer === undefined) {
+          return;
+        }
+        clearTimeout(timer);
+        timer = undefined;
+        probe.removeAttribute("src");
+        probe.load();
+        if (duration !== undefined) {
+          this.audioDurationCache.set(url, duration);
+        }
+        resolve(duration);
+      };
+      timer = setTimeout(() => done(undefined), 5000);
+      probe.preload = "metadata";
+      probe.addEventListener("loadedmetadata", () =>
+        done(isFinite(probe.duration) ? probe.duration : undefined)
+      );
+      probe.addEventListener("error", () => done(undefined));
+      probe.src = url;
+    });
+  }
+
+  /** Moves playback to offset seconds into pair, keeping SMIL state in sync. */
+  private async seekToPair(pair: MediaOverlayNode, offset: number) {
+    const beginEnd = this.getBeginEndFromNode(pair);
+    const fileTime = (beginEnd.begin ?? 0) + offset;
+
+    // Position the generator at the pair, so that the next pair after it
+    // follows (mediaOverlaysNext()).
+    if (this.mediaOverlayRoot) {
+      this.mediaOverlayGenerator = this.textAudioPairGenerator(
+        this.mediaOverlayRoot
+      );
+      while (true) {
+        const next = this.mediaOverlayGenerator.next();
+        if (next.done || next.value === pair) {
+          break;
+        }
+      }
+    }
+
+    if (this.getUrlNoQuery(pair) === this.currentAudioUrl) {
+      // Same audio file: set the state before seeking, so that
+      // trackCurrentTime() does not see the new time as a jump out of the
+      // pair and move to the start of a pair.
+      this.mediaOverlayTextAudioPair = pair;
+      this.currentAudioBegin = beginEnd.begin;
+      this.currentAudioEnd = beginEnd.end;
+      this.audioElement.currentTime = fileTime;
+    } else {
+      // Another audio file: detach time tracking while the new file loads
+      // (currentTime is 0 meanwhile, which would look like a rewind).
+      // playClip() attaches it again after play().
+      this.ensureOnTimeUpdate(true, false);
+      await this.playMediaOverlaysAudio(pair, fileTime, beginEnd.end, true);
+    }
+    this.mediaOverlayHighlight(this.pairFragmentId(pair));
+  }
+
+  private pairFragmentId(pair: MediaOverlayNode): string | undefined {
+    if (!pair.Text) {
+      return undefined;
+    }
+    return pair.Text.substring(pair.Text.lastIndexOf("#") + 1);
+  }
+
   async startReadAloud(startTime?: number) {
     this.bufferedMode = false;
     if (this.navigator.rights.enableMediaOverlays) {
@@ -645,6 +835,9 @@ export class MediaOverlayModule implements ReaderModule {
     if (this.navigator.rights.enableMediaOverlays) {
       this.settings.playing = true;
       await this.audioElement.play();
+      // Tracking may be detached if the user seeked to another audio file
+      // while paused (seekToPair()).
+      this.ensureOnTimeUpdate(false, true);
       if (this.play) this.play.style.display = "none";
       if (this.pause) this.pause.style.removeProperty("display");
     }
